@@ -4,3 +4,6 @@ include_paths = ["source/node_modules"]
 
 [compiler.solc.optimizer]
 enabled = true
+
+[testing]
+cmd="revm"

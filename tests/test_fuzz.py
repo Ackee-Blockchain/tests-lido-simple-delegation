@@ -3,8 +3,9 @@ from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Set, Tuple
+from typing import Dict, Tuple
 
+from ordered_set import OrderedSet
 from wake.testing import *
 from wake.testing.fuzzing import *
 
@@ -38,8 +39,8 @@ class Vote:
     voting_power: int
     script: bytes
     executed: bool
-    yea_voters: Set[Account]
-    nay_voters: Set[Account]
+    yea_voters: OrderedSet[Account]
+    nay_voters: OrderedSet[Account]
 
 
 class TokenSnapshots:
@@ -51,10 +52,10 @@ class TokenSnapshots:
         self._balances_snapshots = defaultdict(list)
 
     def total_supply(self) -> int:
-        return self.total_supply_at(default_chain.blocks["latest"].number)
+        return self.total_supply_at(chain.blocks["latest"].number)
 
     def balance_of(self, account: Account) -> int:
-        return self.balance_of_at(account, default_chain.blocks["latest"].number)
+        return self.balance_of_at(account, chain.blocks["latest"].number)
 
     def total_supply_at(self, block_number: int) -> int:
         index = bisect_right(self._total_supply_snapshots, block_number, key=lambda x: x[0])
@@ -69,12 +70,12 @@ class TokenSnapshots:
         return self._balances_snapshots[account][index - 1][1]
 
     def generate_tokens(self, account: Account, amount: int) -> None:
-        self._balances_snapshots[account].append((default_chain.blocks["latest"].number, self.balance_of(account) + amount))
-        self._total_supply_snapshots.append((default_chain.blocks["latest"].number, self.total_supply() + amount))
+        self._balances_snapshots[account].append((chain.blocks["latest"].number, self.balance_of(account) + amount))
+        self._total_supply_snapshots.append((chain.blocks["latest"].number, self.total_supply() + amount))
 
     def destroy_tokens(self, account: Account, amount: int) -> None:
-        self._balances_snapshots[account].append((default_chain.blocks["latest"].number, self.balance_of(account) - amount))
-        self._total_supply_snapshots.append((default_chain.blocks["latest"].number, self.total_supply() - amount))
+        self._balances_snapshots[account].append((chain.blocks["latest"].number, self.balance_of(account) - amount))
+        self._total_supply_snapshots.append((chain.blocks["latest"].number, self.total_supply() - amount))
 
 
 class VotingFuzzTest(FuzzTest):
@@ -84,23 +85,23 @@ class VotingFuzzTest(FuzzTest):
     voting: Voting
     voting_admin: Account
 
-    delegates: Dict[Account, Set[Account]]
+    delegates: Dict[Account, OrderedSet[Account]]
     votes: Dict[uint256, Vote]
     vote_time: int
     objection_time: int
     support_required_pct: int
     min_accept_quorum_pct: int
 
-    no_power_accounts: Set[Account]
-    self_votes: Dict[uint256, Set[Account]]
+    no_power_accounts: OrderedSet[Account]
+    self_votes: Dict[uint256, OrderedSet[Account]]
     snapshots: TokenSnapshots
 
     def pre_sequence(self) -> None:
-        default_chain.default_tx_account = default_chain.accounts[0]
+        chain.default_tx_account = chain.accounts[0]
 
-        self.no_power_accounts = set(random.sample(default_chain.accounts, 5))
-        self.self_votes = defaultdict(set)
-        self.delegates = defaultdict(set)
+        self.no_power_accounts = OrderedSet(random.sample(chain.accounts, 5))
+        self.self_votes = defaultdict(OrderedSet)
+        self.delegates = defaultdict(OrderedSet)
         self.votes = {}
         self.snapshots = TokenSnapshots()
 
@@ -116,9 +117,9 @@ class VotingFuzzTest(FuzzTest):
         acl_template = ACL(deployer.deploy_(acl_code).return_value)
 
         self.kernel = Kernel(deployer.deploy_(kernel_code + abi.encode_packed(False)).return_value)
-        self.kernel.initialize(acl_template, default_chain.accounts[0])
+        self.kernel.initialize(acl_template, chain.accounts[0])
         kernel_acl = ACL(self.kernel.acl())
-        kernel_acl.createPermission(default_chain.accounts[0], self.kernel, self.kernel.APP_MANAGER_ROLE(), default_chain.accounts[0])
+        kernel_acl.createPermission(chain.accounts[0], self.kernel, self.kernel.APP_MANAGER_ROLE(), chain.accounts[0])
 
         registry_impl = EVMScriptRegistry(deployer.deploy_(script_registry_code).return_value)
         registry_app_id = bytes.fromhex("ddbcfd564f642ab5627cf68b9b7d374fb4f8a36e941a75d89c87998cef03bd61")
@@ -131,11 +132,12 @@ class VotingFuzzTest(FuzzTest):
 
         self.script_executor = IEVMScriptExecutor(deployer.deploy_(script_executor_code).return_value)
 
-        kernel_acl.createPermission(default_chain.accounts[0], registry, registry.REGISTRY_ADD_EXECUTOR_ROLE(), default_chain.accounts[0])
+        kernel_acl.createPermission(chain.accounts[0], registry, registry.REGISTRY_ADD_EXECUTOR_ROLE(), chain.accounts[0])
         registry.addScriptExecutor(self.script_executor)
         # creates executor with id 1
 
         impl = Voting(deployer.deploy_(voting_code).return_value)
+        impl.pytypes_resolver = Voting
 
         app_id = random_bytes(32)
         self.voting = Voting(self.kernel.newAppInstance(app_id, impl).return_value)
@@ -148,28 +150,28 @@ class VotingFuzzTest(FuzzTest):
         kernel_acl.createPermission(self.voting_admin, self.voting, self.voting.MODIFY_QUORUM_ROLE(), self.voting_admin)
 
         # distribute tokens
-        for account in set(default_chain.accounts) - self.no_power_accounts:
+        for account in OrderedSet(chain.accounts) - self.no_power_accounts:
             amount = random_int(10**18, 10**19)
             self.token.generateTokens(account, amount)
             self.snapshots.generate_tokens(account, amount)
 
-        default_chain.default_tx_account = random_account()
+        chain.default_tx_account = random_account()
 
     def post_invariants(self) -> None:
-        opened_votes = [v for v in self.votes.values() if not v.executed and default_chain.blocks["latest"].timestamp < v.start + self.vote_time]
+        opened_votes = [v for v in self.votes.values() if not v.executed and chain.blocks["latest"].timestamp < v.start + self.vote_time]
 
         # roll time forward
         if random.random() < 0.8 or len(opened_votes) == 0:
             time_diff = random_int(self.vote_time // 1000, self.vote_time // 200)
-            default_chain.mine(lambda t: t + time_diff)
+            chain.mine(lambda t: t + time_diff)
         else:
             nearest_vote = min(opened_votes, key=lambda v: v.start + self.vote_time)
             new_timestamp = nearest_vote.start + self.vote_time + random.choice([-1, 0, 1])
 
-            if new_timestamp <= default_chain.blocks["latest"].timestamp:
-                default_chain.mine(lambda t: t + random_int(1, 10))
+            if new_timestamp <= chain.blocks["latest"].timestamp:
+                chain.mine(lambda t: t + random_int(1, 10))
             else:
-                default_chain.mine(lambda t: new_timestamp)
+                chain.mine(lambda t: new_timestamp)
 
     def _get_vote_phase(self, vote: Vote, timestamp: int) -> Voting.VotePhase:
         if timestamp >= vote.start + self.vote_time:
@@ -185,7 +187,7 @@ class VotingFuzzTest(FuzzTest):
 
         return (
             not vote.executed and
-            self._get_vote_phase(vote, default_chain.blocks["latest"].timestamp) == Voting.VotePhase.Closed and
+            self._get_vote_phase(vote, chain.blocks["latest"].timestamp) == Voting.VotePhase.Closed and
             yea * 10 ** 18 > (yea + nay) * vote.min_support and
             yea * 10 ** 18 > vote.voting_power * vote.min_accept
         )
@@ -242,7 +244,7 @@ class VotingFuzzTest(FuzzTest):
     def flow_generate_tokens(self):
         owner = random_account(predicate=lambda a: a not in self.no_power_accounts)
         amount = random_int(10**18, 10**19)
-        self.token.generateTokens(owner, amount, from_=default_chain.accounts[0])
+        self.token.generateTokens(owner, amount, from_=chain.accounts[0])
 
         self.snapshots.generate_tokens(owner, amount)
 
@@ -252,7 +254,7 @@ class VotingFuzzTest(FuzzTest):
     def flow_destroy_tokens(self):
         owner = random_account()
         amount = random_int(0, self.snapshots.balance_of(owner))
-        self.token.destroyTokens(owner, amount, from_=default_chain.accounts[0])
+        self.token.destroyTokens(owner, amount, from_=chain.accounts[0])
 
         self.snapshots.destroy_tokens(owner, amount)
 
@@ -286,8 +288,8 @@ class VotingFuzzTest(FuzzTest):
             self.snapshots.total_supply_at(tx.block.number),
             script,
             False,
-            set(),
-            set(),
+            OrderedSet(),
+            OrderedSet(),
         )
 
         assert tx.events == [Voting.StartVote(vote_id, self.voting_admin.address, metadata)]
@@ -296,7 +298,7 @@ class VotingFuzzTest(FuzzTest):
 
     @flow(weight=1000)
     def flow_vote(self):
-        pending_timestamp = default_chain.blocks["pending"].timestamp
+        pending_timestamp = chain.blocks["pending"].timestamp
         main_vote_ids = [
             vote_id for vote_id, vote in self.votes.items()
             if self._get_vote_phase(vote, pending_timestamp) == Voting.VotePhase.Main
@@ -345,7 +347,7 @@ class VotingFuzzTest(FuzzTest):
 
     @flow(weight=1000)
     def flow_vote_for(self):
-        pending_timestamp = default_chain.blocks["pending"].timestamp
+        pending_timestamp = chain.blocks["pending"].timestamp
         main_vote_ids = [
             vote_id for vote_id, vote in self.votes.items()
             if self._get_vote_phase(vote, pending_timestamp) == Voting.VotePhase.Main
@@ -401,7 +403,7 @@ class VotingFuzzTest(FuzzTest):
 
     @flow(weight=1000)
     def flow_vote_for_multiple(self):
-        pending_timestamp = default_chain.blocks["pending"].timestamp
+        pending_timestamp = chain.blocks["pending"].timestamp
         main_vote_ids = [
             vote_id for vote_id, vote in self.votes.items()
             if self._get_vote_phase(vote, pending_timestamp) == Voting.VotePhase.Main
@@ -485,7 +487,7 @@ class VotingFuzzTest(FuzzTest):
             min_support_votes = (yea + nay) * vote.min_support
             min_accept_votes = vote.voting_power * vote.min_accept
 
-        execute_timestamp = default_chain.blocks["pending"].timestamp
+        execute_timestamp = chain.blocks["pending"].timestamp
 
         with may_revert(("VOTING_NO_VOTE", "VOTING_CAN_NOT_EXECUTE")) as e:
             tx = self.voting.executeVote(vote_id, from_=random_account())
@@ -499,10 +501,10 @@ class VotingFuzzTest(FuzzTest):
             yea * 10 ** 18 <= min_accept_votes
         ):
             assert e.value == Error("VOTING_CAN_NOT_EXECUTE")
+
         else:
             assert e.value is None
             assert Voting.ExecuteVote(vote_id) in tx.events
-
             vote.executed = True
 
             logger.info(f"Executed vote {vote}")
@@ -561,7 +563,7 @@ class VotingFuzzTest(FuzzTest):
     def invariant_votes(self):
         # check only last 20 votes to avoid performance issues
         for vote in list(self.votes.values())[:-20]:
-            latest_timestamp = default_chain.blocks["latest"].timestamp
+            latest_timestamp = chain.blocks["latest"].timestamp
             is_open = latest_timestamp - vote.start < self.vote_time and not vote.executed
             phase = self._get_vote_phase(vote, latest_timestamp)
 
@@ -578,7 +580,7 @@ class VotingFuzzTest(FuzzTest):
             assert self.voting.canExecute(vote.vote_id) == self._can_execute_vote(vote)
 
             states = []
-            for acc in default_chain.accounts:
+            for acc in chain.accounts:
                 if acc not in vote.yea_voters and acc not in vote.nay_voters:
                     state = Voting.VoterState.Absent
                 elif acc in vote.yea_voters and acc in self.self_votes[vote.vote_id]:
@@ -600,11 +602,11 @@ class VotingFuzzTest(FuzzTest):
                 assert {Account(v) for v in delegated_voters} == self.delegates[acc]
                 assert voting_power == [self.snapshots.balance_of_at(Account(v), vote.snapshot_block) for v in delegated_voters]
 
-            assert self.voting.getVotersStateAtVote(vote.vote_id, list(default_chain.accounts)) == states
+            assert self.voting.getVotersStateAtVote(vote.vote_id, list(chain.accounts)) == states
 
     @invariant(period=15)
     def invariant_delegated_voters(self):
-        for acc in default_chain.accounts:
+        for acc in chain.accounts:
             voters, powers = self.voting.getDelegatedVoters(acc, 0, 100)
             assert {Account(v) for v in voters} == self.delegates[acc]
             assert powers == [self.snapshots.balance_of(Account(v)) for v in voters]
@@ -613,7 +615,7 @@ class VotingFuzzTest(FuzzTest):
             assert self.voting.getDelegatedVotersCount(acc) == len(self.delegates[acc])
 
 
-@default_chain.connect(accounts=20)
+@chain.connect(accounts=20)
 @on_revert(lambda e: print(e.tx.call_trace if e.tx is not None else 'Call reverted'))
 def test_voting():
     VotingFuzzTest().run(10, 10_000)
